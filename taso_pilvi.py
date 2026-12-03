@@ -80,6 +80,51 @@ def laheta_lomake(s: requests.Session, lomake, sivun_osoite: str):
     v.raise_for_status()
 
 
+def onko_pelilista(html: str) -> bool:
+    k = BeautifulSoup(html, "html.parser")
+    return any(tr.find("input", {"type": "checkbox"}) for tr in k.find_all("tr"))
+
+
+def etsi_erotuomarilinkki(html: str):
+    """Etsii ensimmäisen linkin 'Erotuomari'-otsikon jälkeen (oma nimi)."""
+    k = BeautifulSoup(html, "html.parser")
+    for el in k.find_all(string=re.compile(r"^\s*Erotuomari\s*$")):
+        a = el.find_next("a", href=True)
+        if a:
+            return a
+    return None
+
+
+def etsi_linkki(html: str, teksti: str):
+    """Etsii linkin, jonka teksti on täsmälleen annettu (isoilla/pienillä kirjaimilla ei väliä)."""
+    k = BeautifulSoup(html, "html.parser")
+    for a in k.find_all("a", href=True):
+        if a.get_text(" ", strip=True).lower() == teksti.lower():
+            return a
+    return None
+
+
+def kuvaile(nimi: str, r):
+    k = BeautifulSoup(r.text, "html.parser")
+    print(f"{nimi} -> {r.status_code} | otsikko: {sivun_otsikko(r.text)} | polku: "
+          f"{urlparse(r.url).path[:50]} | rivejä: {len(k.find_all('tr'))} | valintaruutuja: "
+          f"{len(k.find_all('input', {'type': 'checkbox'}))}")
+
+
+def tulosta_linkit(html: str):
+    """Tulostaa vain pelien hakuun viittaavat linkit (teksti + polku), ei henkilötietoja."""
+    k = BeautifulSoup(html, "html.parser")
+    sanat = ("avoin", "peli", "ottelu", "vapaa", "tarjol")
+    linkit = []
+    for a in k.find_all("a", href=True):
+        teksti = a.get_text(" ", strip=True)
+        if teksti and any(x in teksti.lower() for x in sanat):
+            rivi = f"{teksti[:30]} -> {urlparse(a['href']).path[:50]}"
+            if rivi not in linkit:
+                linkit.append(rivi)
+    print("Sivun linkit:", " ;; ".join(linkit[:15]) or "(ei osuvia)")
+
+
 def kirjaudu(s: requests.Session) -> str:
     """Kokeilee ensin pelisivua, sitten sivuston etusivua. Kirjautuu, jos lomake löytyy."""
     u = urlparse(TASO_URL)
@@ -99,13 +144,34 @@ def kirjaudu(s: requests.Session) -> str:
             continue
         laheta_lomake(s, lomake, r.url)
         r2 = s.get(TASO_URL, timeout=30)
-        print(f"Pelisivu kirjautumisen jälkeen -> {r2.status_code} | otsikko: {sivun_otsikko(r2.text)}")
-        k = BeautifulSoup(r2.text, "html.parser")
-        print("Sivulla vielä salasanakenttä:", etsi_lomake(r2.text) is not None,
-              "| rivejä:", len(k.find_all("tr")),
-              "| valintaruutuja:", len(k.find_all("input", {"type": "checkbox"})),
-              "| skriptejä:", len(k.find_all("script")))
+        kuvaile("Pelisivu kirjautumisen jälkeen", r2)
         r2.raise_for_status()
+
+        # Kirjautumisen jälkeen Taso voi näyttää "Oma tili" -sivun. Erotuomarirooli
+        # valitaan klikkaamalla omaa nimeä "Erotuomari"-laatikossa.
+        if not onko_pelilista(r2.text):
+            linkki = etsi_erotuomarilinkki(r2.text)
+            if linkki is None:
+                print("Erotuomari-linkkiä ei löytynyt Oma tili -sivulta.")
+                tulosta_linkit(r2.text)
+            else:
+                print("Erotuomari-linkki löytyi, polku:", urlparse(linkki["href"]).path[:50])
+                r3 = s.get(urljoin(r2.url, linkki["href"]), timeout=30)
+                kuvaile("Erotuomarisivu", r3)
+                r3.raise_for_status()
+                # Valikon "Avoimet"-linkki vie avoimien pelien listalle
+                avoimet = etsi_linkki(r3.text, "Avoimet")
+                if avoimet is not None:
+                    print("Avoimet-linkki löytyi, polku:", urlparse(avoimet["href"]).path[:50])
+                    r2 = s.get(urljoin(r3.url, avoimet["href"]), timeout=30)
+                else:
+                    print("Avoimet-linkkiä ei löytynyt, kokeillaan TASO_URL:ia.")
+                    tulosta_linkit(r3.text)
+                    r2 = s.get(TASO_URL, timeout=30)
+                kuvaile("Avoimet-sivu", r2)
+                r2.raise_for_status()
+                if not onko_pelilista(r2.text):
+                    tulosta_linkit(r2.text)
         return r2.text
     raise requests.HTTPError("Pelisivua ei saatu auki eikä kirjautumislomaketta löytynyt")
 
