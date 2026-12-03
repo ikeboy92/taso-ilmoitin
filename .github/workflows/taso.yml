@@ -1,0 +1,49 @@
+name: Taso-ilmoitin
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      testi:
+        description: "Lähetä testi-ilmoitus"
+        type: boolean
+        default: false
+
+concurrency: taso-ilmoitin
+
+jobs:
+  tarkista:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests beautifulsoup4
+
+      - name: Palauta aiemmin nähdyt pelit
+        uses: actions/cache/restore@v4
+        with:
+          path: tila
+          key: tila-${{ github.run_id }}
+          restore-keys: tila-
+
+      - name: Tarkista Taso
+        run: python taso_pilvi.py
+        env:
+          TASO_URL: ${{ secrets.TASO_URL }}
+          TASO_USER: ${{ secrets.TASO_USER }}
+          TASO_PASS: ${{ secrets.TASO_PASS }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TESTI: ${{ inputs.testi }}
+
+      - name: Tallenna nähdyt pelit
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: tila
+          key: tila-${{ github.run_id }}
