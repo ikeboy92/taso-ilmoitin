@@ -72,6 +72,9 @@ def laheta_lomake(s: requests.Session, lomake, sivun_osoite: str):
         elif tyyppi == "checkbox" and "remember" in nimi.lower():
             data[nimi] = inp.get("value") or "on"
     osoite = urljoin(sivun_osoite, lomake.get("action") or sivun_osoite)
+    kentat = [f"{(i.get('name') or '?')}:{(i.get('type') or 'text')}" for i in lomake.find_all("input")]
+    print("Lomakkeen kentät:", ", ".join(kentat), "| tapa:", (lomake.get("method") or "get").upper(),
+          "| polku:", urlparse(osoite).path[:40])
     v = s.post(osoite, data=data, timeout=30, allow_redirects=True)
     print("Kirjautumislomakkeen lähetys ->", v.status_code)
     v.raise_for_status()
@@ -96,7 +99,12 @@ def kirjaudu(s: requests.Session) -> str:
             continue
         laheta_lomake(s, lomake, r.url)
         r2 = s.get(TASO_URL, timeout=30)
-        print(f"Pelisivu kirjautumisen jälkeen -> {r2.status_code}")
+        print(f"Pelisivu kirjautumisen jälkeen -> {r2.status_code} | otsikko: {sivun_otsikko(r2.text)}")
+        k = BeautifulSoup(r2.text, "html.parser")
+        print("Sivulla vielä salasanakenttä:", etsi_lomake(r2.text) is not None,
+              "| rivejä:", len(k.find_all("tr")),
+              "| valintaruutuja:", len(k.find_all("input", {"type": "checkbox"})),
+              "| skriptejä:", len(k.find_all("script")))
         r2.raise_for_status()
         return r2.text
     raise requests.HTTPError("Pelisivua ei saatu auki eikä kirjautumislomaketta löytynyt")
