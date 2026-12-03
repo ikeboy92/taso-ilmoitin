@@ -40,20 +40,23 @@ def ilmoita(otsikko: str, viesti: str):
         print("Ilmoituksen lähetys epäonnistui:", type(e).__name__)
 
 
-def kirjaudu(s: requests.Session) -> str:
-    """Hakee sivun. Jos vastaan tulee kirjautumislomake, täyttää ja lähettää sen. Palauttaa lopullisen HTML:n."""
-    r = s.get(TASO_URL, timeout=30)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
+def sivun_otsikko(html: str) -> str:
+    try:
+        t = BeautifulSoup(html, "html.parser").title
+        return t.get_text(strip=True)[:60] if t else "(ei otsikkoa)"
+    except Exception:
+        return "?"
 
-    lomake = None
+
+def etsi_lomake(html: str):
+    soup = BeautifulSoup(html, "html.parser")
     for f in soup.find_all("form"):
         if f.find("input", {"type": "password"}):
-            lomake = f
-            break
-    if lomake is None:
-        return r.text  # ei kirjautumislomaketta -> ollaan jo sisällä
+            return f
+    return None
 
+
+def laheta_lomake(s: requests.Session, lomake, sivun_osoite: str):
     data = {}
     for inp in lomake.find_all("input"):
         nimi = inp.get("name")
@@ -68,15 +71,35 @@ def kirjaudu(s: requests.Session) -> str:
             data[nimi] = inp.get("value")
         elif tyyppi == "checkbox" and "remember" in nimi.lower():
             data[nimi] = inp.get("value") or "on"
+    osoite = urljoin(sivun_osoite, lomake.get("action") or sivun_osoite)
+    v = s.post(osoite, data=data, timeout=30, allow_redirects=True)
+    print("Kirjautumislomakkeen lähetys ->", v.status_code)
+    v.raise_for_status()
 
-    osoite = urljoin(r.url, lomake.get("action") or r.url)
-    vastaus = s.post(osoite, data=data, timeout=30, allow_redirects=True)
-    vastaus.raise_for_status()
 
-    # Haetaan varsinainen sivu uudelleen kirjautuneena
-    r2 = s.get(TASO_URL, timeout=30)
-    r2.raise_for_status()
-    return r2.text
+def kirjaudu(s: requests.Session) -> str:
+    """Kokeilee ensin pelisivua, sitten sivuston etusivua. Kirjautuu, jos lomake löytyy."""
+    u = urlparse(TASO_URL)
+    juuri = f"{u.scheme}://{u.netloc}/"
+    for osoite in (TASO_URL, juuri):
+        r = s.get(osoite, timeout=30)
+        nimi = "pelisivu" if osoite == TASO_URL else "etusivu"
+        print(f"Haku ({nimi}) -> {r.status_code} | palvelin: {r.headers.get('Server', '?')} "
+              f"| otsikko: {sivun_otsikko(r.text)}")
+        if r.status_code != 200:
+            continue
+        lomake = etsi_lomake(r.text)
+        if lomake is None:
+            if osoite == TASO_URL:
+                return r.text  # ei kirjautumislomaketta -> ollaan jo sisällä
+            print("Etusivulla ei ole kirjautumislomaketta.")
+            continue
+        laheta_lomake(s, lomake, r.url)
+        r2 = s.get(TASO_URL, timeout=30)
+        print(f"Pelisivu kirjautumisen jälkeen -> {r2.status_code}")
+        r2.raise_for_status()
+        return r2.text
+    raise requests.HTTPError("Pelisivua ei saatu auki eikä kirjautumislomaketta löytynyt")
 
 
 def hae_pelit(html: str) -> dict:
@@ -108,18 +131,18 @@ def main():
     tila = json.loads(TILA.read_text(encoding="utf-8")) if TILA.exists() else None
 
     s = requests.Session()
-    s.headers["User-Agent"] = "Mozilla/5.0 (henkilökohtainen Taso-ilmoitin)"
+    s.headers.update({
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "fi-FI,fi;q=0.9,en;q=0.5",
+    })
 
     try:
         html = kirjaudu(s)
         pelit = hae_pelit(html)
     except requests.RequestException as e:
-        print("Verkkovirhe:", type(e).__name__)
-        if getattr(e, "response", None) is not None:
-            print("Tilakoodi:", e.response.status_code,
-                  "| pyyntö:", e.response.request.method,
-                  "| palvelin:", urlparse(e.response.url).netloc,
-                  "| polku:", urlparse(e.response.url).path[:40])
+        print("Verkkovirhe:", type(e).__name__, str(e)[:80] if not e.response else "")
         sys.exit(1)
 
     print(f"Löytyi {len(pelit)} peliä")  # vain määrä, ei sisältöä
