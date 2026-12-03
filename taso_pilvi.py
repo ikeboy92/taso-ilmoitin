@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -115,6 +115,11 @@ def main():
         pelit = hae_pelit(html)
     except requests.RequestException as e:
         print("Verkkovirhe:", type(e).__name__)
+        if getattr(e, "response", None) is not None:
+            print("Tilakoodi:", e.response.status_code,
+                  "| pyyntö:", e.response.request.method,
+                  "| palvelin:", urlparse(e.response.url).netloc,
+                  "| polku:", urlparse(e.response.url).path[:40])
         sys.exit(1)
 
     print(f"Löytyi {len(pelit)} peliä")  # vain määrä, ei sisältöä
