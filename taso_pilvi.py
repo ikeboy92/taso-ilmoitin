@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""
+Taso-ilmoitin (pilviversio, GitHub Actions).
+Yksi ajo = yksi tarkistus. GitHub ajaa tämän automaattisesti noin 5 minuutin välein.
+Tunnukset luetaan GitHubin salaisuuksista (Secrets), ei koskaan tästä tiedostosta.
+"""
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
+from bs4 import BeautifulSoup
+
+TASO_URL = os.environ["TASO_URL"]
+USERNAME = os.environ["TASO_USER"]
+PASSWORD = os.environ["TASO_PASS"]
+NTFY_TOPIC = os.environ["NTFY_TOPIC"]
+TESTI = os.getenv("TESTI", "").lower() == "true"
+
+# Peli huomioidaan vain jos rivillä on jokin näistä sanoista. Tyhjä lista = kaikki.
+SUODATIN = ["Pohjoinen"]
+
+TILA = Path("tila/nahdyt.json")
+PAIVA_RE = re.compile(r"\b(Ma|Ti|Ke|To|Pe|La|Su)\s+\d{1,2}\.\d{1,2}\.\d{4}")
+
+
+def ilmoita(otsikko: str, viesti: str):
+    try:
+        requests.post(
+            f"https://ntfy.sh/{NTFY_TOPIC}",
+            data=viesti.encode("utf-8"),
+            headers={"Title": otsikko, "Priority": "high", "Click": TASO_URL, "Tags": "soccer"},
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        print("Ilmoituksen lähetys epäonnistui:", type(e).__name__)
+
+
+def kirjaudu(s: requests.Session) -> str:
+    """Hakee sivun. Jos vastaan tulee kirjautumislomake, täyttää ja lähettää sen. Palauttaa lopullisen HTML:n."""
+    r = s.get(TASO_URL, timeout=30)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+
+    lomake = None
+    for f in soup.find_all("form"):
+        if f.find("input", {"type": "password"}):
+            lomake = f
+            break
+    if lomake is None:
+        return r.text  # ei kirjautumislomaketta -> ollaan jo sisällä
+
+    data = {}
+    for inp in lomake.find_all("input"):
+        nimi = inp.get("name")
+        if not nimi:
+            continue
+        tyyppi = (inp.get("type") or "text").lower()
+        if tyyppi == "password":
+            data[nimi] = PASSWORD
+        elif tyyppi in ("text", "email") and nimi not in data:
+            data[nimi] = USERNAME
+        elif tyyppi in ("hidden", "submit") and inp.get("value") is not None:
+            data[nimi] = inp.get("value")
+        elif tyyppi == "checkbox" and "remember" in nimi.lower():
+            data[nimi] = inp.get("value") or "on"
+
+    osoite = urljoin(r.url, lomake.get("action") or r.url)
+    vastaus = s.post(osoite, data=data, timeout=30, allow_redirects=True)
+    vastaus.raise_for_status()
+
+    # Haetaan varsinainen sivu uudelleen kirjautuneena
+    r2 = s.get(TASO_URL, timeout=30)
+    r2.raise_for_status()
+    return r2.text
+
+
+def hae_pelit(html: str) -> dict:
+    soup = BeautifulSoup(html, "html.parser")
+    pelit = {}
+    paiva = ""
+    for tr in soup.find_all("tr"):
+        teksti = tr.get_text(" ", strip=True)
+        on_peli = tr.find("input", {"type": "checkbox"}) is not None
+        m = PAIVA_RE.search(teksti)
+        if m and not on_peli:
+            paiva = m.group(0)
+            continue
+        linkki = tr.find("a")
+        if not on_peli or not linkki:
+            continue
+        numero = linkki.get_text(strip=True)
+        kuvaus = " | ".join(
+            x for x in (td.get_text(" ", strip=True) for td in tr.find_all("td")) if x
+        )
+        if SUODATIN and not any(w.lower() in kuvaus.lower() for w in SUODATIN):
+            continue
+        pelit[f"{paiva}#{numero}"] = f"{paiva}  {kuvaus}"
+    return pelit
+
+
+def main():
+    TILA.parent.mkdir(exist_ok=True)
+    tila = json.loads(TILA.read_text(encoding="utf-8")) if TILA.exists() else None
+
+    s = requests.Session()
+    s.headers["User-Agent"] = "Mozilla/5.0 (henkilökohtainen Taso-ilmoitin)"
+
+    try:
+        html = kirjaudu(s)
+        pelit = hae_pelit(html)
+    except requests.RequestException as e:
+        print("Verkkovirhe:", type(e).__name__)
+        sys.exit(1)
+
+    print(f"Löytyi {len(pelit)} peliä")  # vain määrä, ei sisältöä
+
+    if TESTI:
+        ilmoita("Taso-ilmoitin testi", f"Toimii. Löysin Tasosta {len(pelit)} peliä.")
+
+    if not pelit:
+        # Kirjautuminen epäonnistui tai sivun rakenne ei täsmää. Varoitetaan vain kerran.
+        if not (tila and tila.get("varoitettu")):
+            ilmoita("Taso-ilmoitin", "Pelejä ei löytynyt. Kirjautuminen tai sivun luku ei toimi.")
+            TILA.write_text(
+                json.dumps({"pelit": (tila or {}).get("pelit", {}), "varoitettu": True},
+                           ensure_ascii=False),
+                encoding="utf-8",
+            )
+        return
+
+    if tila is None:
+        TILA.write_text(json.dumps({"pelit": pelit, "varoitettu": False}, ensure_ascii=False),
+                        encoding="utf-8")
+        print("Ensimmäinen ajo: nykyiset pelit tallennettu.")
+        return
+
+    nahdyt = tila.get("pelit", {})
+    uudet = {k: v for k, v in pelit.items() if k not in nahdyt}
+    for v in uudet.values():
+        ilmoita("Uusi peli Tasossa", v)
+    print(f"Uusia pelejä: {len(uudet)}")
+
+    nahdyt.update(pelit)
+    TILA.write_text(json.dumps({"pelit": nahdyt, "varoitettu": False}, ensure_ascii=False),
+                    encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
